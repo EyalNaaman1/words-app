@@ -1,0 +1,20 @@
+name: reminders
+on:
+  schedule: [{ cron: "23 6-19 * * *" }]
+  workflow_dispatch: {}
+permissions: { contents: read }
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    env:
+      FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+    steps:
+      - if: env.FIREBASE_SERVICE_ACCOUNT != ''
+        uses: actions/checkout@v4
+      - if: env.FIREBASE_SERVICE_ACCOUNT != ''
+        run: |
+          unzip -q words_app.zip
+          cd words_app/project/push
+          npm install --omit=dev --no-audit --no-fund --silent
+          node send.mjs
