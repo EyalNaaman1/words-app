@@ -1,1 +1,88 @@
-{ name: deploy, on: { push: { branches: [main] }, workflow_dispatch: {} }, permissions: { contents: read, pages: write, id-token: write }, jobs: { deploy: { runs-on: ubuntu-latest, environment: { name: github-pages }, steps: [ { uses: "actions/checkout@v4" }, { run: "unzip -q words_app.zip" }, { uses: "actions/upload-pages-artifact@v3", with: { path: words_app/site } }, { uses: "actions/deploy-pages@v4" } ] } } }
+name: deploy
+on:
+  push: { branches: [main] }
+  workflow_dispatch: {}
+permissions: { contents: read, pages: write, id-token: write }
+concurrency: { group: pages, cancel-in-progress: false }
+
+jobs:
+  # האתר עולה מיד, עם קבצי השמע שכבר קיימים
+  deploy:
+    runs-on: ubuntu-latest
+    environment: { name: github-pages }
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -q words_app.zip
+      - uses: actions/cache/restore@v4
+        with: { path: audio, key: "audio-v1-${{ github.run_id }}", restore-keys: audio-v1- }
+      - run: mkdir -p audio && cp -r audio words_app/site/audio && python3 words_app/project/tts/index.py words_app/site/audio
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: words_app/site }
+      - uses: actions/deploy-pages@v4
+
+  # ייצור הקול לטקסטים חדשים, בשמונה מכונות במקביל
+  voice:
+    needs: deploy
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: { shard: [0, 1, 2, 3, 4, 5, 6, 7] }
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -q words_app.zip
+      - uses: actions/cache/restore@v4
+        with: { path: audio, key: "audio-v1-${{ github.run_id }}", restore-keys: audio-v1- }
+      - name: check what is missing
+        id: check
+        run: |
+          mkdir -p audio new
+          node words_app/project/tts/texts.mjs words_app/project/src texts.json
+          python3 - <<'PY'
+          import json, os
+          t = json.load(open('texts.json'))
+          missing = {k: v for i, (k, v) in enumerate(t.items()) if i % 8 == ${{ matrix.shard }} and not os.path.exists(f'audio/{k}.mp3')}
+          json.dump(missing, open('missing.json', 'w'))
+          open(os.environ['GITHUB_OUTPUT'], 'a').write(f'count={len(missing)}\n')
+          PY
+      - if: steps.check.outputs.count != '0'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
+          pip install -q "kokoro-onnx==0.7.*"
+          base=https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0
+          curl -sSfLO $base/kokoro-v1.0.onnx
+          curl -sSfLO $base/voices-v1.0.bin
+          BUDGET_MIN=320 python3 words_app/project/tts/make.py missing.json new 0 1
+      - if: steps.check.outputs.count != '0'
+        uses: actions/upload-artifact@v4
+        with: { name: "voice-${{ matrix.shard }}", path: new, retention-days: 1 }
+
+  publish:
+    needs: voice
+    if: ${{ !cancelled() && needs.voice.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    environment: { name: github-pages }
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -q words_app.zip
+      - uses: actions/cache/restore@v4
+        with: { path: audio, key: "audio-v1-${{ github.run_id }}", restore-keys: audio-v1- }
+      - uses: actions/download-artifact@v4
+        id: new
+        with: { pattern: voice-*, path: parts, merge-multiple: true }
+      - name: merge
+        id: merge
+        run: |
+          mkdir -p audio parts
+          echo "count=$(find parts -name '*.mp3' | wc -l)" >> "$GITHUB_OUTPUT"
+          find parts -name '*.mp3' ! -name '*.tmp.mp3' -exec cp -t audio {} +
+      - if: steps.merge.outputs.count != '0'
+        uses: actions/cache/save@v4
+        with: { path: audio, key: "audio-v1-${{ github.run_id }}" }
+      - if: steps.merge.outputs.count != '0'
+        run: cp -r audio words_app/site/audio && python3 words_app/project/tts/index.py words_app/site/audio
+      - if: steps.merge.outputs.count != '0'
+        uses: actions/upload-pages-artifact@v3
+        with: { path: words_app/site, name: github-pages-voice }
+      - if: steps.merge.outputs.count != '0'
+        uses: actions/deploy-pages@v4
+        with: { artifact_name: github-pages-voice }
